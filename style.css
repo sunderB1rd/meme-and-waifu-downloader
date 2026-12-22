@@ -64,6 +64,21 @@
   color: rgb(244, 33, 46);
 }
 
+.xvd-quote-container {
+  position: relative;
+}
+
+.xvd-quote-btn {
+  position: absolute;
+  inset-block-start: 4px;
+  inset-inline-end: 8px;
+  z-index: 6;
+}
+
+.xvd-quote-btn.xvd-loading {
+  pointer-events: auto;
+}
+
 .xvd-photo-btn {
   position: absolute;
   top: 8px;

@@ -3,18 +3,25 @@
   // в MV3, поэтому достаточно одного алиаса, без полифилла.
   const browser = globalThis.browser ?? globalThis.chrome;
 
-  // tweetId -> { screenName, createdAt, videos: [], gifs: [], photos: [{url, ext}] }
+  // tweetId -> { screenName, createdAt, videos: [], gifs: [], photos: [{url, ext}], quoteId }
   const mediaMap = new Map();
   // ключ картинки -> { tweetId, idx } — обратный индекс, чтобы не перебирать всю карту
   const photoIndex = new Map();
   const MAX_TWEETS = 600;
   const PHOTO_SELECTOR = 'img[src*="pbs.twimg.com/media/"], img[srcset*="pbs.twimg.com/media/"]';
+  const VIDEO_SELECTOR = 'video:not([src*="video.twimg.com/tweet_video/"]), img[src*="ext_tw_video_thumb/"], img[srcset*="ext_tw_video_thumb/"], img[src*="amplify_video_thumb/"], img[srcset*="amplify_video_thumb/"]';
+  const STATUS_WRAPPER = '[data-href*="/status/"], a[href*="/status/"]';
+  const TIMELINE_CELL = 'li[data-index], [data-testid="cellInnerDiv"]';
+  const QUOTE_FRAME = '[data-slot="embedded-tweet-frame"], [data-testid="quoteTweet"]';
+  const QUOTE_LINK_SELECTOR = 'div[role="link"][tabindex="0"], [role="link"][data-href], a[href*="/status/"]';
   const VIEWER_SELECTOR = '[aria-modal="true"], [role="dialog"]';
-  const STATUS_PATH = /^\/(\w+)\/status\/(\d+)(?:[/?#]|$)/;
+  const STATUS_PATH = /^\/(\w+|i\/web)\/status\/(\d+)(?:[/?#]|$)/;
   const buttonMedia = new WeakMap();
   const photoButtons = new Map();
 
   let settingsCache = null;
+  let pageScriptReady = false;
+  let requestedStatusId;
 
   // Санитизация, имена файлов и дефолты настроек живут в shared.js: те же
   // функции нужны попапу для превью пути, и расходиться им нельзя.
@@ -71,6 +78,8 @@
     script.src = browser.runtime.getURL("inject.js");
     script.onload = function () {
       this.remove();
+      pageScriptReady = true;
+      requestScan();
     };
     script.onerror = function (e) {
       console.error("[XVD] failed to inject inject.js:", e);
@@ -96,7 +105,19 @@
   }
 
   function setMedia(tweetId, info) {
-    if (mediaMap.has(tweetId)) dropTweet(tweetId);
+    const previous = mediaMap.get(tweetId);
+    if (previous) {
+      // Связь с цитатой, превью и видео одного поста могут прийти разными ответами.
+      info = {
+        screenName: info.screenName ?? previous.screenName,
+        createdAt: info.createdAt ?? previous.createdAt,
+        quoteId: info.quoteId ?? previous.quoteId,
+        photos: info.photos.length ? info.photos : previous.photos,
+        videos: info.videos.length ? info.videos : previous.videos,
+        gifs: info.gifs.length ? info.gifs : previous.gifs,
+      };
+      dropTweet(tweetId);
+    }
     mediaMap.set(tweetId, info);
     indexPhotos(tweetId, info);
     // Ограничиваем рост при длительном скролле: Map хранит порядок вставки,
@@ -382,13 +403,11 @@
     flashResult(btn, allOk, pending);
   }
 
-  function findActionBar(article) {
-    const actions = [...article.querySelectorAll("[data-engagement-action]")].filter(
-      (action) => action.closest("article") === article
-    );
+  function findActionBar(article, owns) {
+    const actions = [...article.querySelectorAll("[data-engagement-action]")].filter(owns);
     const reply = actions.find((action) => action.dataset.engagementAction === "reply");
     const replyGroup = reply?.closest('[role="group"]');
-    if (replyGroup?.closest("article") === article) return replyGroup;
+    if (replyGroup && owns(replyGroup)) return replyGroup;
     if (actions.length > 1) {
       let bar = actions[0].parentElement;
       while (bar !== article) {
@@ -396,9 +415,7 @@
         bar = bar.parentElement;
       }
     }
-    const groups = [...article.querySelectorAll('[role="group"]')].filter(
-      (group) => group.closest("article") === article
-    );
+    const groups = [...article.querySelectorAll('[role="group"]')].filter(owns);
     return groups.at(-1) || reply?.parentElement || null;
   }
 
@@ -437,34 +454,40 @@
     return Math.round(iconSize + ICON_PADDING * 2);
   }
 
-  function addTweetButton(article, tweetId, info) {
-    const actionBar = findActionBar(article);
-
+  function placeDownloadButton(article, target, actionBar, tweetId, info, isQuote = false) {
+    const buttonClass = isQuote ? "xvd-quote-btn" : "xvd-video-btn";
     // Узлы переиспользуются при скролле: если кнопка осталась от другого твита,
     // она указывала бы на чужое медиа — пересоздаём.
-    const existing = [...article.querySelectorAll(".xvd-video-btn")].find(
-      (btn) => btn.closest("article") === article
-    );
+    const existing = [...article.querySelectorAll(`.${buttonClass}`)].find((btn) => {
+      const owner = btn.closest("article");
+      return owner === article || (isQuote && owner?.parentElement.closest("article") === article);
+    });
+    const title = info && mediaCount(info) ? describeMedia(info) : null;
     if (existing) {
-      if (actionBar?.contains(existing) && info &&
-          existing.dataset.xvdTweet === tweetId && existing.title === describeMedia(info)) {
+      const oldPlacement = isQuote ? existing : existing.closest(".xvd-btn-wrapper") || existing;
+      if (target && oldPlacement.parentElement === target && title &&
+          existing.dataset.xvdTweet === tweetId && existing.title === title) {
+        if (isQuote && window.getComputedStyle(target).position === "static") {
+          target.classList.add("xvd-quote-container");
+        }
         buttonMedia.set(existing, info);
         return;
       }
-      const oldWrapper = existing.closest(".xvd-btn-wrapper");
-      (oldWrapper || existing).remove();
+      if (isQuote) oldPlacement.parentElement.classList.remove("xvd-quote-container");
+      oldPlacement.remove();
     }
-    if (!actionBar || !info || !mediaCount(info)) return;
+    if (!target || !title) return;
 
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.className = "xvd-download-btn xvd-video-btn";
-    btn.title = describeMedia(info);
+    btn.className = `xvd-download-btn ${buttonClass}`;
+    btn.title = title;
+    if (isQuote) btn.setAttribute("aria-label", `${title} from quoted post`);
     btn.dataset.xvdTweet = tweetId;
     buttonMedia.set(btn, info);
 
-    const { size: iconSize, color } = detectIconStyle(actionBar);
-    const btnSize = detectButtonSize(actionBar, iconSize);
+    const { size: iconSize, color } = actionBar ? detectIconStyle(actionBar) : { size: 18.75, color: null };
+    const btnSize = actionBar ? detectButtonSize(actionBar, iconSize) : Math.round(iconSize + ICON_PADDING * 2);
     btn.style.width = `${btnSize}px`;
     btn.style.height = `${btnSize}px`;
     // Цвет отдаём переменной, а не в style.color: инлайновое свойство
@@ -486,10 +509,23 @@
       downloadAll(buttonMedia.get(btn), tweetId, btn);
     });
 
+    if (isQuote) {
+      // Карточка цитаты сама обрабатывает нажатия и открывает другой пост.
+      for (const event of ["pointerdown", "mousedown", "auxclick"]) {
+        btn.addEventListener(event, (e) => e.stopPropagation());
+      }
+      btn.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") e.stopPropagation();
+      });
+      if (window.getComputedStyle(target).position === "static") target.classList.add("xvd-quote-container");
+      target.appendChild(btn);
+      return;
+    }
+
     const wrapper = document.createElement("div");
     wrapper.className = "xvd-btn-wrapper";
     wrapper.appendChild(btn);
-    actionBar.appendChild(wrapper);
+    target.appendChild(wrapper);
   }
 
   // --- Кнопки на отдельных картинках (лента + вьювер) ---
@@ -553,7 +589,7 @@
       const key = source && baseMediaKey(source);
       const media = img.closest('picture') || img;
       const container = img.closest('div[data-testid="tweetPhoto"]') || media.parentElement;
-      const match = key && (lookupPhoto(key) || visiblePhotos.get(img) ||
+      const match = key && (visiblePhotos.get(img) || lookupPhoto(key) ||
         (img === viewerImg && photoInViewer(img, source)));
       const existing = photoButtons.get(img);
 
@@ -690,92 +726,188 @@
     true
   );
 
-  function getTweetIdentity(article) {
-    const wrapper = article.closest('[role="link"][data-href]');
-    const href = wrapper?.getAttribute("data-href");
-    if (href) {
-      const wrapped = STATUS_PATH.exec(href.startsWith(location.origin + "/") ? href.slice(location.origin.length) : href);
-      if (wrapped) return wrapped;
+  function findQuoteCard(article) {
+    // В x-web цитата — вложенный article внутри отдельной рамки. У старой
+    // вёрстки может быть только помеченный div или кликабельная карточка.
+    for (const card of article.querySelectorAll(`${QUOTE_FRAME}, article`)) {
+      if (card.parentElement.closest("article") !== article) continue;
+      if (card.matches(QUOTE_FRAME)) return card;
+      const wrapper = card.closest(STATUS_WRAPPER);
+      return wrapper && wrapper !== article && article.contains(wrapper) ? wrapper : card;
     }
-    const links = article.querySelectorAll('a[href*="/status/"]');
-    let firstLink = null;
-    for (const a of links) {
-      if (a.origin !== location.origin || a.closest("article") !== article || a.closest('[data-testid="quoteTweet"]')) continue;
-      const match = STATUS_PATH.exec(a.pathname);
-      if (match && (a.querySelector("time") || a.getAttribute("aria-hidden") === "true")) return match;
-      firstLink ||= match;
-    }
-    return firstLink;
-  }
 
-  // У цитат медиа принадлежит вложенному твиту, а не внешнему —
-  // тогда ищем владельца по картинкам внутри статьи.
-  function resolveByImages(article) {
-    const imgs = article.querySelectorAll(PHOTO_SELECTOR);
-    for (const img of imgs) {
-      const source = mediaImageSource(img, "media");
-      if (!source) continue;
-      const match = lookupPhoto(baseMediaKey(source));
-      if (match) return { tweetId: match.tweetId, info: match.info };
+    const cards = article.querySelectorAll(QUOTE_LINK_SELECTOR);
+    for (const card of cards) {
+      if (card.closest("article") !== article || card.closest('[data-testid="tweetText"]')) continue;
+      if (card.querySelector('[data-testid="User-Name"], [data-testid="UserName"], [data-testid="tweetText"]') &&
+          !card.querySelector('[data-engagement-action="reply"], [data-testid="reply"]')) return card;
     }
     return null;
   }
 
-  function collectRenderedMedia(article, identity, visiblePhotos) {
-    const info = { screenName: identity[1], createdAt: null, photos: [], videos: [], gifs: [] };
-    const indices = new Map();
-    for (const img of article.querySelectorAll(PHOTO_SELECTOR)) {
-      if (img.closest("article") !== article) continue;
+  function statusIdentity(href) {
+    if (!href) return null;
+    try {
+      const url = new URL(href, location.origin);
+      const match = url.origin === location.origin && STATUS_PATH.exec(url.pathname);
+      return match ? { screenName: match[1], tweetId: match[2] } : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function getTweetIdentity(scope, wrapper, owns) {
+    const wrapped = statusIdentity(wrapper?.getAttribute("data-href") || wrapper?.getAttribute("href"));
+    if (wrapped) return wrapped;
+    const links = scope.querySelectorAll('a[href*="/status/"]');
+    let firstLink = null;
+    for (const a of links) {
+      if (!owns(a) || a.closest('[data-testid="tweetText"]')) continue;
+      const identity = statusIdentity(a.getAttribute("href"));
+      if (!identity) continue;
+      if (a.querySelector("time") || a.getAttribute("aria-hidden") === "true") return identity;
+      if (scope.localName === "article" || /\/(?:photo|video)\/\d+(?:[/?#]|$)/.test(a.pathname)) {
+        firstLink ||= identity;
+      }
+    }
+    return firstLink;
+  }
+
+  function resolveByImages(scope, owns, excludedId) {
+    const imgs = scope.querySelectorAll(PHOTO_SELECTOR);
+    for (const img of imgs) {
+      if (!owns(img)) continue;
       const source = mediaImageSource(img, "media");
       if (!source) continue;
+      const match = lookupPhoto(baseMediaKey(source));
+      if (match && match.tweetId !== excludedId) {
+        return { tweetId: match.tweetId, screenName: match.info.screenName };
+      }
+    }
+    return null;
+  }
+
+  function collectMedia(scope, owns, identity, visiblePhotos) {
+    if (!identity) return null;
+    const { tweetId, screenName } = identity;
+    const cached = mediaMap.get(tweetId);
+    const rendered = {
+      screenName: cached?.screenName ?? screenName,
+      createdAt: cached?.createdAt ?? null,
+      photos: [], videos: [], gifs: [],
+    };
+    const cachedIndices = new Map(cached?.photos.map((p, idx) => [baseMediaKey(p.url), idx]));
+    const indices = new Map();
+    for (const img of scope.querySelectorAll(PHOTO_SELECTOR)) {
+      if (!owns(img)) continue;
+      const source = mediaImageSource(img, "media");
+      if (!source) continue;
+      const key = baseMediaKey(source);
+      const cachedIndex = cachedIndices.get(key);
+      if (cachedIndex !== undefined) {
+        visiblePhotos.set(img, { tweetId, info: cached, idx: cachedIndex });
+        continue;
+      }
       const photo = originalPhoto(source);
       if (!photo) continue;
-      const key = baseMediaKey(photo.url);
       if (!indices.has(key)) {
-        indices.set(key, info.photos.length);
-        info.photos.push(photo);
+        indices.set(key, rendered.photos.length);
+        rendered.photos.push(photo);
       }
-      visiblePhotos.set(img, { tweetId: identity[2], info, idx: indices.get(key) });
+      visiblePhotos.set(img, { tweetId, info: rendered, idx: indices.get(key) });
     }
-    const gifs = new Set();
-    for (const element of article.querySelectorAll('img[src*="tweet_video_thumb/"], img[srcset*="tweet_video_thumb/"], video')) {
-      if (element.closest("article") !== article) continue;
+
+    // Адрес из API может быть в лучшем качестве, а плеер может держать только blob.
+    // Прямые адреса из DOM нужны, когда этого вида медиа ещё нет в кэше.
+    const videos = new Set(cached?.videos);
+    const gifs = new Set(cached?.gifs);
+    for (const element of scope.querySelectorAll('img[src*="tweet_video_thumb/"], img[srcset*="tweet_video_thumb/"], video')) {
+      if (!owns(element)) continue;
       const isVideo = element.localName === "video";
       const source = isVideo ? element.poster : mediaImageSource(element, "tweet_video_thumb");
       const gif = /^https:\/\/pbs\.twimg\.com\/tweet_video_thumb\/([\w-]+)\./.exec(source || "");
       if (gif) {
-        gifs.add(`https://video.twimg.com/tweet_video/${gif[1]}.mp4`);
+        if (!cached?.gifs.length) gifs.add(`https://video.twimg.com/tweet_video/${gif[1]}.mp4`);
       } else if (isVideo) {
         const url = element.currentSrc || element.src;
         if (!/^https:\/\/video\.twimg\.com\/[^?#]+\.mp4(?:[?#]|$)/i.test(url)) continue;
-        if (url.startsWith("https://video.twimg.com/tweet_video/")) gifs.add(url);
-        else info.videos.push(url);
+        if (url.startsWith("https://video.twimg.com/tweet_video/")) {
+          if (!cached?.gifs.length) gifs.add(url);
+        } else if (!cached?.videos.length) {
+          videos.add(url);
+        }
       }
     }
-    info.gifs = [...gifs];
-    return mediaCount(info) ? info : null;
+    const info = {
+      ...rendered,
+      photos: cached?.photos.length ? cached.photos : rendered.photos,
+      videos: [...videos],
+      gifs: [...gifs],
+    };
+    // Бывает, что до запуска плеера в DOM есть прямой MP4, а затем его
+    // заменяет blob. Запоминаем найденный адрес под ID владельца видео,
+    // чтобы следующая перерисовка не убрала кнопку скачивания.
+    if ((!cached?.videos.length && info.videos.length) || (!cached?.gifs.length && info.gifs.length)) {
+      setMedia(tweetId, { ...info, photos: [] });
+    }
+    return info;
   }
 
   function scanTweets() {
-    const articles = document.querySelectorAll("article");
+    const articles = [...document.querySelectorAll("article")]
+      .filter((article) => !article.parentElement.closest("article"));
+    // У открытого поста x-web может не быть своей ссылки в разметке.
+    // Привязываем адрес вкладки только к единственному посту вне ячеек ленты.
+    const openedPost = statusIdentity(location.pathname);
+    const focalPosts = openedPost
+      ? articles.filter((article) => !article.closest(`${TIMELINE_CELL}, ${STATUS_WRAPPER}, ${VIEWER_SELECTOR}`))
+      : [];
+    const focalPost = focalPosts.length === 1 ? focalPosts[0] : null;
     const visiblePhotos = new WeakMap();
     for (const article of articles) {
-      const identity = getTweetIdentity(article);
-      const tweetId = identity?.[2];
-      let info = tweetId ? mediaMap.get(tweetId) : null;
-      let ownerId = tweetId;
+      const quote = findQuoteCard(article);
+      const owns = (node) => node.closest("article") === article && !quote?.contains(node);
+      const wrapper = article.closest(STATUS_WRAPPER);
+      const identity = (article === focalPost ? openedPost : getTweetIdentity(article, wrapper, owns)) ??
+        resolveByImages(article, owns);
+      const actionBar = findActionBar(article, owns);
+      const info = collectMedia(article, owns, identity, visiblePhotos);
+      placeDownloadButton(article, actionBar, actionBar, identity?.tweetId, info);
 
-      if (!info || !mediaCount(info)) {
-        const fallback = resolveByImages(article);
-        if (fallback) {
-          info = fallback.info;
-          ownerId = fallback.tweetId;
-        }
+      const tweetId = identity?.tweetId;
+      if (pageScriptReady && tweetId && tweetId === openedPost?.tweetId &&
+          tweetId !== requestedStatusId && !info?.videos.length &&
+          location.pathname.replace(/\/$/, "").endsWith(`/status/${tweetId}`) &&
+          [...article.querySelectorAll(VIDEO_SELECTOR)].some(owns)) {
+        requestedStatusId = tweetId;
+        window.postMessage({ source: "xvd-extension", type: "read-status-media", tweetId }, location.origin);
       }
 
-      // Разметка первого экрана может содержать фото раньше данных GraphQL.
-      if (!info && tweetId) info = collectRenderedMedia(article, identity, visiblePhotos);
-      addTweetButton(article, ownerId, info);
+      let quoteIdentity = null;
+      let quoteInfo = null;
+      let quoteTarget = quote;
+      if (quote) {
+        const quoteArticle = quote.localName === "article" ? quote : quote.querySelector("article");
+        const ownsQuote = (node) => {
+          const owner = node.closest("article");
+          return owner === quoteArticle || owner === article;
+        };
+        const wrapper = quoteArticle?.closest(STATUS_WRAPPER);
+        const quoteLink = wrapper && quote.contains(wrapper) ? wrapper : quote;
+        const quoteId = mediaMap.get(identity?.tweetId)?.quoteId;
+        quoteIdentity = getTweetIdentity(quote, quoteLink, ownsQuote) ??
+          (quoteId ? { tweetId: quoteId } : resolveByImages(quote, ownsQuote, identity?.tweetId));
+        if (quoteIdentity?.tweetId !== identity?.tweetId) {
+          quoteInfo = collectMedia(quote, ownsQuote, quoteIdentity, visiblePhotos);
+        }
+        // Если карточка сама является ссылкой, кнопку ставим рядом с ней.
+        if (quote.localName === "a") {
+          const parent = quote.parentElement;
+          quoteTarget = [...parent.children].every((el) => el === quote || el.matches(".xvd-quote-btn"))
+            ? parent : null;
+        }
+      }
+      placeDownloadButton(article, quoteTarget, actionBar, quoteIdentity?.tweetId, quoteInfo, true);
     }
     // Картинки ищем по всей странице — так кнопка работает и в ленте, и во вьювере.
     addPhotoButtons(visiblePhotos);
@@ -802,8 +934,9 @@
     childList: true,
     subtree: true,
     attributes: true,
-    attributeFilter: ["src", "srcset", "poster", "href", "data-href", "data-engagement-action"],
+    attributeFilter: ["src", "srcset", "poster", "href", "data-href", "data-slot", "data-testid", "role", "tabindex", "data-engagement-action"],
   });
+  document.addEventListener("loadedmetadata", requestScan, true);
   // Устанавливаем приёмник сообщений до запуска внедрённого скрипта.
   injectPageScript();
 
